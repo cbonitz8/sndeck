@@ -25,6 +25,8 @@ def hermetic_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("SNDECK_CONFIG", str(home / "sndeck-config.toml"))
     monkeypatch.setenv("SNDECK_STATE", str(home / "sndeck-state.json"))
     monkeypatch.setenv("SNDECK_SCRATCH", str(home / "scratch"))
+    monkeypatch.setenv("SN_LOCK_DIR", str(home / "locks"))
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     real_rmtree = shutil.rmtree
 
     def guarded_rmtree(path, *a, **k):

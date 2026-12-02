@@ -376,3 +376,202 @@ def test_push_keeps_local_edit_the_instance_did_not_take(tmp_path, sn_client):
     assert is_dirty(f)
     assert o.warning is not None and "script" in o.warning
     assert "did not take" in o.warning
+
+
+from sndeck import lock
+from sndeck.auth import AuthExpiredError
+
+
+def _locked_pair(tmp_path, monkeypatch, *, on_build=None, on_put=None):
+    """Two Global copies, A targeting _P and B targeting _M, with routing stubbed.
+    on_build(name) runs as each plan is built (before the lock); on_put(name) as each
+    record is PUT (inside the lock)."""
+    a, b = "a" * 32, "b" * 32
+    fa, fb = _copy(tmp_path, a, "A", _P), _copy(tmp_path, b, "B", _M)
+    client = _client(_set_routes({_P: ("phase 1", "global"), _M: ("member", "global")},
+                                 "global"))
+    by_path = {str(fa): (a, "A"), str(fb): (b, "B")}
+
+    def build(c, path):
+        sys_id, name = by_path[str(path)]
+        if on_build:
+            on_build(name)
+        return PushPlan("sys_script", sys_id, name, [], [], False)
+    monkeypatch.setattr("sndeck.push.build_push_plan", build)
+
+    def put(c, plan):
+        if on_put:
+            on_put(plan.name)
+    monkeypatch.setattr("sndeck.push.apply_push", put)
+    monkeypatch.setattr("sndeck.push.set_current_application", lambda *a, **k: None)
+    monkeypatch.setattr("sndeck.push.set_scope_pointer", lambda *a, **k: None)
+    owners = {a: _P, b: _M}
+    monkeypatch.setattr("sndeck.push.capture_for_record",
+                        lambda c, t, s: _cap(owners[s], "owner"))
+    return client, [fa, fb]
+
+
+def test_push_all_holds_the_lock_per_record_and_frees_it_between(tmp_path, monkeypatch):
+    seen = []
+    client, paths = _locked_pair(
+        tmp_path, monkeypatch,
+        on_build=lambda name: seen.append((name, "build", lock.read_meta("dev"))),
+        on_put=lambda name: seen.append((name, "put", lock.read_meta("dev"))))
+
+    outcomes = push_all(client, paths)
+
+    assert all(o.pushed and o.capture_error is None for o in outcomes)
+    held = {(name, step): meta for name, step, meta in seen}
+    assert held[("A", "build")] is None and held[("B", "build")] is None
+    assert held[("A", "put")].holder == lock.process_holder()
+    assert held[("A", "put")].set == _P and held[("B", "put")].set == _M
+    assert lock.status("dev") is None
+
+
+def test_push_all_holds_the_lock_through_the_capture_check(tmp_path, monkeypatch):
+    client, paths = _locked_pair(tmp_path, monkeypatch)
+    during = []
+
+    def capture(c, t, s):
+        during.append(lock.read_meta("dev"))
+        return _cap(_P, "owner")
+    monkeypatch.setattr("sndeck.push.capture_for_record", capture)
+
+    push_all(client, paths[:1])
+
+    assert during[0] is not None and during[0].holder == lock.process_holder()
+
+
+def test_push_all_frees_the_lock_when_a_push_throws(tmp_path, monkeypatch):
+    def boom(name):
+        raise RuntimeError("instance changed since pull")
+    client, paths = _locked_pair(tmp_path, monkeypatch, on_put=boom)
+
+    outcomes = push_all(client, paths)
+
+    assert [o.pushed for o in outcomes] == [False, False]
+    assert lock.status("dev") is None
+
+
+def test_push_all_frees_the_lock_when_auth_expires_mid_record(tmp_path, monkeypatch):
+    def expire(name):
+        raise AuthExpiredError("token expired")
+    client, paths = _locked_pair(tmp_path, monkeypatch, on_put=expire)
+
+    try:
+        push_all(client, paths)
+    except AuthExpiredError:
+        pass
+    else:
+        raise AssertionError("AuthExpiredError must propagate")
+    assert lock.status("dev") is None
+
+
+def test_push_inside_the_sessions_own_hold_passes_through_and_keeps_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
+    lock.acquire("dev", "sess-1", note="MCP writes", set_id=_P)
+    holders = []
+    client, paths = _locked_pair(
+        tmp_path, monkeypatch, on_put=lambda name: holders.append(lock.read_meta("dev").holder))
+
+    outcomes = push_all(client, paths[:1])
+
+    assert outcomes[0].pushed and outcomes[0].reason is None
+    assert holders == ["sess-1"]
+    after = lock.read_meta("dev")
+    assert after.holder == "sess-1" and after.note == "MCP writes"
+
+
+def test_push_inside_the_sessions_hold_refuses_a_record_for_another_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
+    lock.acquire("dev", "sess-1", set_id=_P)
+    client, paths = _locked_pair(tmp_path, monkeypatch)
+
+    outcomes = push_all(client, paths)
+
+    assert outcomes[0].pushed and not outcomes[1].pushed
+    assert "sess-1" in outcomes[1].reason and _M in outcomes[1].reason
+    assert lock.read_meta("dev").holder == "sess-1"
+
+
+def test_a_busy_lock_fails_that_record_naming_the_holder_and_the_rest_still_try(
+        tmp_path, monkeypatch):
+    def build(name):
+        if name == "A":
+            lock.acquire("dev", "sess-other", note="ticket 9")
+        else:
+            lock.release("dev", "sess-other")
+    client, paths = _locked_pair(tmp_path, monkeypatch, on_build=build)
+
+    outcomes = push_all(client, paths, lock_wait=0)
+
+    assert not outcomes[0].pushed and "sess-other" in outcomes[0].reason
+    assert outcomes[1].pushed and outcomes[1].reason is None
+
+
+def test_two_pushes_in_one_session_do_not_share_a_hold(tmp_path, monkeypatch):
+    """Each push process holds as pid@host, never as the session id, so a second
+    `sndeck push` from the same session waits for the first instead of joining it."""
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
+    first_push = "4242@elsewhere"
+    lock.acquire("dev", first_push, note="sndeck push in session sess-1")
+    client, paths = _locked_pair(tmp_path, monkeypatch)
+
+    outcomes = push_all(client, paths[:1], lock_wait=0)
+
+    assert not outcomes[0].pushed and first_push in outcomes[0].reason
+    assert lock.read_meta("dev").holder == first_push
+
+
+def test_a_push_names_its_session_in_the_lock_note(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
+    notes = []
+    client, paths = _locked_pair(
+        tmp_path, monkeypatch, on_put=lambda name: notes.append(lock.read_meta("dev")))
+
+    push_all(client, paths[:1])
+
+    assert notes[0].holder == lock.process_holder()
+    assert "sess-1" in notes[0].note
+
+
+def test_push_inside_a_set_less_session_hold_passes_through(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-1")
+    lock.acquire("dev", "sess-1", note="sn-lock.sh acquire, no set")
+    client, paths = _locked_pair(tmp_path, monkeypatch)
+
+    outcomes = push_all(client, paths)
+
+    assert [o.pushed for o in outcomes] == [True, True]
+    after = lock.read_meta("dev")
+    assert (after.holder, after.set) == ("sess-1", None)
+
+
+def test_two_pushes_in_one_process_take_turns(tmp_path, monkeypatch):
+    """The TUI's write worker is a thread Textual cannot cancel, so a second push-all can
+    start while the first runs; both hold as the same pid@host."""
+    import threading
+    release_first = threading.Event()
+    first_in = threading.Event()
+    order = []
+
+    def put(name):
+        order.append(f"put:{name}")
+        if name == "A":
+            first_in.set()
+            release_first.wait(5)
+    client, paths = _locked_pair(tmp_path, monkeypatch, on_put=put)
+
+    first = threading.Thread(target=push_all, args=(client, paths[:1]))
+    first.start()
+    assert first_in.wait(5)
+    second = threading.Thread(target=push_all, args=(client, paths[1:]))
+    second.start()
+    second.join(0.5)
+    blocked = second.is_alive()
+    release_first.set()
+    first.join(5)
+    second.join(5)
+
+    assert blocked
+    assert order == ["put:A", "put:B"]

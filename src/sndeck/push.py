@@ -1,8 +1,12 @@
 """UI-free push orchestration: scope routing + apply. Shared by app.py and cli.py."""
 from __future__ import annotations
 
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import lock
 
 from .auth import AuthExpiredError
 from .refresh import apply_refresh
@@ -51,7 +55,19 @@ def _not_taken(changes, live: dict) -> list[str]:
     return [c.field for c in changes if _norm(c.local) != _norm(_body(fields, c.field))]
 
 
-def push_all(client, record_paths: list) -> list["PushOutcome"]:
+def _record_hold(instance: str, set_id: str, wait: float):
+    session = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    outer = session if session else None
+    note = f"sndeck push in session {session}" if session else "sndeck push"
+    return lock.hold(instance, lock.process_holder(), outer=outer, set_id=set_id, note=note,
+                     wait=wait)
+
+
+_PUSHING = threading.Lock()
+
+
+def push_all(client, record_paths: list, *,
+             lock_wait: float = lock.DEFAULT_WAIT) -> list["PushOutcome"]:
     """Push every staged record path. Per-record: build plan, route to the copy's
     `_meta.target_set` (refusing ref copies and targets that are not in progress), aim
     that scope's pointer at the target, align the active scope only when it changes,
@@ -63,7 +79,16 @@ def push_all(client, record_paths: list) -> list["PushOutcome"]:
     stays dirty and the outcome warns, naming those fields. A
     failed record becomes a not-pushed outcome and the rest still push; a miscapture is
     a pushed outcome carrying capture_error. AuthExpiredError propagates (never
-    swallowed)."""
+    swallowed). Each record's route, push and capture check run inside the instance's
+    update-set lock, held as this process (pid@host) and freed between records; inside
+    an existing hold by this Claude Code session the push joins that hold and leaves it.
+    Pushes in one process take turns, since they share the pid@host holder.
+    A lock still busy after lock_wait seconds fails that record, naming the holder."""
+    with _PUSHING:
+        return _push_records(client, record_paths, lock_wait)
+
+
+def _push_records(client, record_paths: list, lock_wait: float) -> list["PushOutcome"]:
     user = current_user(client)
     aligned = read_pref(client, user.sys_id, "apps.current_app") if user else None
     outcomes: list[PushOutcome] = []
@@ -90,34 +115,35 @@ def push_all(client, record_paths: list) -> list["PushOutcome"]:
                 raise RuntimeError("no target update set; run `sndeck retarget`")
             if not (isinstance(target, dict) and "sys_id" in target and "name" in target):
                 raise RuntimeError("malformed target_set in record.json; run `sndeck retarget`")
-            meta = set_routing_meta(client, target["sys_id"])
-            if meta is None:
-                raise RuntimeError(f"target set '{target['name']}' not found on "
-                                   f"{client.instance.name}; run `sndeck retarget`")
-            if meta.state != "in progress":
-                raise RuntimeError(f"target set '{meta.name}' is {meta.state}; "
-                                   f"run `sndeck retarget`")
-            intended = meta.sys_id
-            if user:
+            with _record_hold(client.instance.name, target["sys_id"], lock_wait):
+                meta = set_routing_meta(client, target["sys_id"])
+                if meta is None:
+                    raise RuntimeError(f"target set '{target['name']}' not found on "
+                                       f"{client.instance.name}; run `sndeck retarget`")
+                if meta.state != "in progress":
+                    raise RuntimeError(f"target set '{meta.name}' is {meta.state}; "
+                                       f"run `sndeck retarget`")
+                intended = meta.sys_id
+                if user:
+                    try:
+                        moved = set_scope_pointer(client, user.sys_id, meta.scope, intended)
+                        if meta.scope != aligned:
+                            set_current_application(client, user.sys_id, meta.scope)
+                            routed = meta.scope
+                            aligned = meta.scope
+                        if moved or routed:
+                            client.reset_session()
+                    except AuthExpiredError:
+                        raise
+                    except Exception:
+                        warning = f"could not route scope before pushing {plan.table}/{plan.sys_id}"
+                apply_push(client, plan)
                 try:
-                    moved = set_scope_pointer(client, user.sys_id, meta.scope, intended)
-                    if meta.scope != aligned:
-                        set_current_application(client, user.sys_id, meta.scope)
-                        routed = meta.scope
-                        aligned = meta.scope
-                    if moved or routed:
-                        client.reset_session()
+                    capture_error = verify_capture(client, plan.table, plan.sys_id, intended)
                 except AuthExpiredError:
                     raise
-                except Exception:
-                    warning = f"could not route scope before pushing {plan.table}/{plan.sys_id}"
-            apply_push(client, plan)
-            try:
-                capture_error = verify_capture(client, plan.table, plan.sys_id, intended)
-            except AuthExpiredError:
-                raise
-            except Exception as e:
-                capture_error = f"could not verify capture: {e}"
+                except Exception as e:
+                    capture_error = f"could not verify capture: {e}"
             pushed = True
             rebase = None
             try:

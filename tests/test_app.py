@@ -2162,3 +2162,24 @@ async def test_pull_workers_report_store_invariant_error(tmp_path, monkeypatch, 
         assert app.query_one("#tree", Tree).loading is False
     [(msg, severity)] = notes
     assert "2 folders" in msg and severity == "error"
+
+
+@pytest.mark.asyncio
+async def test_do_push_all_holds_the_lock_around_each_record(tmp_path, monkeypatch):
+    from sndeck import lock
+    a = "a" * 32
+    set_a = "S" * 32
+    fa = make_copy(tmp_path, "dev", "sys_script", "BR_A", a,
+                   target_set={"sys_id": set_a, "name": "Set A"}, dirty=True)
+    client = _client(_routing_routes({set_a: ("Set A", "global")}, "global"))
+    during = []
+
+    def verify(c, table, sys_id, intended):
+        during.append(lock.read_meta("dev"))
+        return None
+    monkeypatch.setattr("sndeck.push.verify_capture", verify)
+
+    await _push_via_app(tmp_path, client, monkeypatch, [(fa, a, "BR_A")])
+
+    assert [m.set for m in during] == [set_a]
+    assert lock.status("dev") is None

@@ -1,4 +1,4 @@
-"""Non-interactive sndeck subcommands (us/pull/retarget/status/push/refresh/gc/migrate)
+"""Non-interactive sndeck subcommands (us/lock/tables/pull/retarget/status/push/refresh/gc/migrate)
 for headless/agent use."""
 from __future__ import annotations
 
@@ -6,10 +6,14 @@ import argparse
 import json
 import os
 import sys
+import time
+
+import httpx
 
 from dataclasses import asdict
 from datetime import date
 
+from . import lock, tables
 from .auth import AuthExpiredError, TokenProvider
 from .config import known_instance_names, load_instance
 from .gc import apply_gc, plan_for, reconcile_and_report
@@ -23,8 +27,8 @@ from .snapshot import DamagedRecordError, read_meta
 from .settings import load_sndeck_config, resolve_instance, resolve_store_root
 from .store import EDIT, REF, Store, StoreInvariantError, check_store_root
 from .sync import is_dirty, local_field_changes
-from .updatesets import (list_update_sets, resolve_current_set, sets_holding,
-                         switch_current_set, update_set_meta, update_set_states)
+from .updatesets import (CaptureWindowError, captures_since, current_user, list_update_sets, resolve_current_set,
+                         sets_holding, switch_current_set, update_set_meta, update_set_states)
 
 GC_VERBS = {"C1": "delete", "C2": "delete", "C3": "move to attic", "C4": "keep",
             "C5": "delete", "C6": "delete"}
@@ -84,6 +88,147 @@ def cmd_us_set(client, sys_id: str, *, as_json: bool) -> int:
         return _fail("could not resolve current ServiceNow user", as_json=as_json)
     obj = {"sys_id": meta.sys_id, "name": meta.name, "state": meta.state, "scope": meta.scope}
     _emit(f"Switched to {meta.name} [{meta.scope}]", obj, as_json)
+    return 0
+
+
+LOCK_ERRORS = (lock.NoHolderError, lock.NotHolderError, lock.CorruptLockError,
+               lock.LockBusyError)
+
+
+def cmd_lock_acquire(connect, instance: str, *, set_id: str | None, holder: str | None,
+                     note: str, wait: float, ttl: int, as_json: bool) -> int:
+    try:
+        who = lock.cross_call_holder(holder, os.environ)
+    except lock.NoHolderError as e:
+        return _fail(str(e), as_json=as_json)
+    target = None
+    client = None
+    if set_id is not None:
+        client = connect()
+        meta = update_set_states(client, [set_id]).get(set_id)
+        if meta is None:
+            return _fail(f"update set {set_id} not found", as_json=as_json)
+        if meta.state != "in progress":
+            return _fail(f"update set '{meta.name}' is {meta.state}; pick an in-progress set",
+                         as_json=as_json)
+        target = {"sys_id": meta.sys_id, "name": meta.name}
+    try:
+        took = lock.acquire(instance, who, note=note, set_id=set_id, wait=wait, ttl=ttl)
+    except LOCK_ERRORS as e:
+        return _fail(str(e), as_json=as_json)
+    if client is not None:
+        switched = False
+        try:
+            switched = switch_current_set(client, set_id)
+            client.reset_session()
+        finally:
+            if took and not switched:
+                lock.release_if_held(instance, who)
+        if not switched:
+            left = "lock released" if took else "lock still held from an earlier acquire"
+            return _fail(f"could not resolve current ServiceNow user; {left}", as_json=as_json)
+    held = lock.read_meta(instance)
+    if held is None or held.holder != who:
+        now_by = "nobody" if held is None else held.holder
+        return _fail(f"{instance} lock was lost during acquire (now held by {now_by}); "
+                     f"the update-set pointer may have moved", as_json=as_json)
+    obj = {"instance": instance, "holder": who, "took": took, "set": target,
+           "started": held.started}
+    where = f" on {target['name']} ({set_id})" if target else ""
+    verb = "Acquired" if took else "Already held, refreshed"
+    _emit(f"{verb} {instance} lock as {who}{where}", obj, as_json)
+    return 0
+
+
+def _window_check(connect, meta: lock.LockMeta):
+    client = connect()
+    user = current_user(client)
+    if user is None:
+        raise CaptureWindowError("could not resolve current ServiceNow user to check capture")
+    skew = client.clock_skew()
+    checked = captures_since(client, user.user_name, meta.started + skew, time.time() + skew)
+    stray = [c for c in checked if c.set_id != meta.set]
+    found = update_set_states(client, [meta.set]).get(meta.set)
+    intended = {"sys_id": meta.set, "name": meta.set if found is None else found.name}
+    return checked, stray, intended
+
+
+def cmd_lock_release(connect, instance: str, *, holder: str | None, as_json: bool) -> int:
+    try:
+        who = lock.cross_call_holder(holder, os.environ)
+        meta = lock.read_meta(instance)
+    except LOCK_ERRORS as e:
+        return _fail(str(e), as_json=as_json)
+    if meta is None:
+        return _fail(f"{instance} lock is not held", as_json=as_json)
+    if meta.holder != who:
+        return _fail(f"refusing to release {instance}: held by {meta.holder}, not {who}",
+                     as_json=as_json)
+    checked, stray, intended, problem = [], [], None, None
+    try:
+        if meta.set is not None and meta.started is None:
+            problem = f"lock meta names set {meta.set} but no start time; capture not checked"
+        elif meta.set is not None:
+            try:
+                checked, stray, intended = _window_check(connect, meta)
+            except CaptureWindowError as e:
+                problem = f"capture not checked: {e}"
+    finally:
+        released = lock.release_if_held(instance, who)
+    obj = {"instance": instance, "released": released, "intended": intended,
+           "checked": len(checked), "stray": [asdict(c) for c in stray]}
+    freed = "lock released" if released else "lock was lost before release"
+    if stray:
+        for c in stray:
+            print(f"MISCAPTURED {c.type} {c.target} in '{c.set_name}' ({c.set_id}), "
+                  f"not '{intended['name']}' ({intended['sys_id']})", file=sys.stderr)
+        problem = (f"{len(stray)} of {len(checked)} rows landed outside "
+                   f"'{intended['name']}' (in {', '.join(sorted({repr(c.set_name) for c in stray}))})")
+    if problem or not released:
+        if as_json:
+            print(json.dumps(obj))
+        return _fail(f"{problem}; {freed}" if problem else freed, as_json=as_json)
+    if meta.set is None:
+        human = f"Released {instance} lock; no set, so no capture check ran"
+    else:
+        human = (f"Released {instance} lock; {len(checked)} rows checked, "
+                 f"all in '{intended['name']}'")
+    _emit(human, obj, as_json)
+    return 0
+
+
+def cmd_lock_status(instance: str, *, as_json: bool) -> int:
+    try:
+        st = lock.status(instance)
+    except lock.CorruptLockError as e:
+        return _fail(str(e), as_json=as_json)
+    if st is None:
+        _emit(f"{instance} lock is free", {"instance": instance, "held": False}, as_json)
+        return 0
+    obj = {**asdict(st.meta), "instance": instance, "held": True, "age": st.age,
+           "stale": st.stale}
+    m = st.meta
+    flag = " (stale)" if st.stale else ""
+    _emit(f"{instance} lock held by {m.holder}, age {st.age}s{flag}, set {m.set}, "
+          f"note: {m.note}", obj, as_json)
+    return 0
+
+
+def cmd_lock_steal(instance: str, *, as_json: bool) -> int:
+    stolen = lock.steal(instance)
+    _emit(f"{instance} lock broken" if stolen else f"{instance} lock was already free",
+          {"instance": instance, "stolen": stolen}, as_json)
+    return 0
+
+
+def cmd_tables_refresh(client, instance: str, *, as_json: bool) -> int:
+    path, data = tables.refresh(client, instance)
+    _emit(f"wrote {path}: {len(data['captured'])} captured, {len(data['known'])} known, "
+          f"{len(data['teams_denied'])} Teams-denied ({instance}, {data['refreshed_at']})",
+          {"path": str(path), "instance": instance, "refreshed_at": data["refreshed_at"],
+           "captured": len(data["captured"]), "known": len(data["known"]),
+           "teams_denied": len(data["teams_denied"])},
+          as_json)
     return 0
 
 
@@ -243,7 +388,9 @@ def cmd_push(client, store, table, sys_id, all_: bool, *, as_json: bool) -> int:
             print(f"warning: {o.warning}", file=sys.stderr)
         if o.capture_error:
             print(f"MISCAPTURED {o.table}/{o.name}: {o.capture_error}", file=sys.stderr)
-    return 1 if any(o.capture_error for o in outcomes) else 0
+    for o in skipped:
+        print(f"skipped {o.name}: {o.reason}", file=sys.stderr)
+    return 1 if skipped or any(o.capture_error for o in outcomes) else 0
 
 
 def _refresh_human(o) -> str:
@@ -393,6 +540,27 @@ def _build_parser() -> argparse.ArgumentParser:
     s = us_sub.add_parser("set", parents=[g])
     s.add_argument("sys_id")
 
+    lk = sub.add_parser("lock", help="the update-set lock around captured saves")
+    lk_sub = lk.add_subparsers(dest="lock_cmd", required=True)
+    acq = lk_sub.add_parser("acquire", parents=[g],
+                            help="take the lock, then switch to --set and reset the session")
+    acq.add_argument("--set", dest="set_id", default=None)
+    acq.add_argument("--note", default="")
+    acq.add_argument("--holder", default=None)
+    acq.add_argument("--wait", type=float, default=lock.DEFAULT_WAIT)
+    acq.add_argument("--ttl", type=int, default=lock.DEFAULT_TTL)
+    rel = lk_sub.add_parser("release", parents=[g],
+                            help="check every row since acquire landed in the set, then free")
+    rel.add_argument("--holder", default=None)
+    lk_sub.add_parser("status", parents=[g])
+    lk_sub.add_parser("steal", parents=[g], help="break the lock whoever holds it")
+
+    tb = sub.add_parser("tables", help="the guard's local table list")
+    tb_sub = tb.add_subparsers(dest="tables_cmd", required=True)
+    tb_sub.add_parser("refresh", parents=[g],
+                      help="read captured, known and Teams-posting tables "
+                           "into the guard's state folder")
+
     pull_p = sub.add_parser("pull", parents=[g],
                             help="pull the record's one local copy")
     pull_p.add_argument("table")
@@ -452,12 +620,36 @@ def _make_client(name: str):
     return TableClient(inst, TokenProvider(inst))
 
 
+def _dispatch_lock(args, instance: str, connect, as_json: bool) -> int:
+    if args.lock_cmd == "acquire":
+        return cmd_lock_acquire(connect, instance, set_id=args.set_id, holder=args.holder,
+                                note=args.note, wait=args.wait, ttl=args.ttl, as_json=as_json)
+    if args.lock_cmd == "release":
+        return cmd_lock_release(connect, instance, holder=args.holder, as_json=as_json)
+    if args.lock_cmd == "status":
+        return cmd_lock_status(instance, as_json=as_json)
+    if args.lock_cmd == "steal":
+        return cmd_lock_steal(instance, as_json=as_json)
+    return 2
+
+
 def dispatch(argv: list[str], *, client_factory=None) -> int:
     """Run one subcommand. Refuses a store root that check_store_root rejects. Without an
     instance registry, the one instance being used is the only known instance name."""
     args = _build_parser().parse_args(argv)
     cfg = load_sndeck_config()
     name = getattr(args, "instance", None) or resolve_instance(os.environ, cfg)
+    make = client_factory if client_factory else _make_client
+    if args.cmd == "lock":
+        try:
+            return _dispatch_lock(args, name, lambda: make(name), args.as_json)
+        except AuthExpiredError as e:
+            return _fail(str(e), as_json=args.as_json)
+    if args.cmd == "tables":
+        try:
+            return cmd_tables_refresh(make(name), name, as_json=args.as_json)
+        except (AuthExpiredError, httpx.HTTPError) as e:
+            return _fail(str(e), as_json=args.as_json)
     if getattr(args, "scratch", None):
         root, source = os.path.expanduser(args.scratch), "--scratch"
     else:
@@ -468,7 +660,6 @@ def dispatch(argv: list[str], *, client_factory=None) -> int:
     if problem:
         return _fail(f"{problem} (store root from {source})", as_json=aj)
     store = Store(root)
-    make = client_factory if client_factory else _make_client
     try:
         if args.cmd == "migrate":
             order = ([n for n in names if default_kind(n) == EDIT]

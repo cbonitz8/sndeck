@@ -2,6 +2,9 @@
 (set-switch, POST/PATCH) and code-artifact fields (push, PUT — the capturing path)."""
 from __future__ import annotations
 
+import time
+from email.utils import parsedate_to_datetime
+
 import httpx
 
 from .auth import AuthExpiredError
@@ -13,6 +16,14 @@ class TableClient:
         self.instance = instance
         self.tokens = token_provider
         self._http = http or httpx.Client(timeout=30)
+        self._skew: float | None = None
+
+    def clock_skew(self) -> float:
+        """Seconds the instance's clock runs ahead of this machine's, from the Date header
+        of the last read. Raises until a read has carried one."""
+        if self._skew is None:
+            raise RuntimeError("no ServiceNow Date header seen yet; read something first")
+        return self._skew
 
     def reset_session(self) -> None:
         """Start a fresh ServiceNow server session on the next request. A session reads
@@ -32,6 +43,9 @@ class TableClient:
                     continue  # token may be stale — force a refresh and retry once
                 raise AuthExpiredError("SN rejected the access token (401). Re-auth via the fork.")
             resp.raise_for_status()
+            served = resp.headers.get("date")
+            if served:
+                self._skew = parsedate_to_datetime(served).timestamp() - time.time()
             return resp.json().get("result", [])
         raise RuntimeError("unreachable: _get loop always returns or raises")
 

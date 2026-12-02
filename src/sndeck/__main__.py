@@ -12,7 +12,8 @@ from .settings import load_sndeck_config, resolve_instance, resolve_store_root, 
 from .store import check_store_root
 
 
-_SUBCOMMANDS = {"us", "pull", "status", "push", "refresh", "retarget", "gc", "migrate"}
+_SUBCOMMANDS = {"us", "lock", "tables", "pull", "status", "push", "refresh", "retarget",
+                "gc", "migrate"}
 _HELP_FLAGS = {"-h", "--help", "help"}
 
 _USAGE = """\
@@ -22,6 +23,9 @@ Usage:
   sndeck                       Launch the interactive TUI (needs a terminal)
   sndeck <store-root>          Launch the TUI with a specific store root
   sndeck us get|ls|set <id>    Show / list / switch the current update set
+  sndeck lock acquire|release|status|steal
+                               Take, check-and-free, show or break the update-set lock
+  sndeck tables refresh        Refresh the guard's local table list
   sndeck pull <table> <id>     Pull the record's one local copy (edit on dev, ref elsewhere;
                                --ref / --edit to choose, --overwrite-local to discard edits)
   sndeck retarget <table> <id> Point an edit copy's push at the current (or --set) set

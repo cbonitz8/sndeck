@@ -882,3 +882,18 @@ def test_pull_onto_damaged_copy_reports_damage_not_missing(tmp_path, capsys, sn_
     err = capsys.readouterr().err
     assert rc == 1
     assert f"damaged record.json at {f / 'record.json'}: missing target_set" in err
+
+
+def test_push_skipped_for_a_busy_lock_names_the_holder_and_fails(tmp_path, capsys, monkeypatch):
+    from sndeck import lock
+    make_copy(tmp_path, "dev", "sys_script_include", "Thing", REC, dirty=True)
+    _stub_push(monkeypatch, SET_A["sys_id"], "Set A", [])
+    lock.acquire("dev", "sess-other", note="ticket 9")
+    import sndeck.push as push_mod
+    real = push_mod.push_all
+    monkeypatch.setattr(cli, "push_all", lambda c, paths: real(c, paths, lock_wait=0))
+    rc = cli.cmd_push(_client(_routes_push()), Store(tmp_path), "sys_script_include", REC,
+                      False, as_json=False)
+    out = capsys.readouterr()
+    assert rc == 1
+    assert "sess-other" in out.err

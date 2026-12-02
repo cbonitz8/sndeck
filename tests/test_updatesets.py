@@ -1,7 +1,7 @@
 import json
 
 import httpx
-from sndeck.updatesets import (current_update_set, recent_captures, capture_for_record,
+from sndeck.updatesets import (current_update_set, captures_since, capture_for_record,
                                records_in_update_set, update_set_records, UpdateSet, Capture,
                                batch_members, update_set_states, UpdateSetMeta,
                                set_current_application, set_scope_pointer)
@@ -41,17 +41,18 @@ def test_current_update_set_none_when_no_pref():
     assert us is None
 
 
-def test_recent_captures_parses_display_values():
+def test_captures_since_parses_display_values():
     def routes(table, params):
-        assert "sys_created_by=cbonitz" in params.get("sysparm_query", "")
-        assert "javascript:gs.hoursAgoStart(2)" in params.get("sysparm_query", "")
+        assert "sys_updated_by=cbonitz" in params.get("sysparm_query", "")
         return [{
             "sys_created_on": {"value": "2026-07-04 14:32:00", "display_value": "July 04, 2026 2:32 PM"},
+            "sys_updated_on": {"value": "2026-07-04 14:32:00", "display_value": "July 04, 2026 2:32 PM"},
             "type": {"value": "sys_script", "display_value": "Business Rule"},
             "target_name": {"value": "My BR", "display_value": "My BR"},
             "update_set": {"value": "SET1", "display_value": "vendor rep hotfix"},
         }]
-    caps = recent_captures(_client(routes), "cbonitz", hours=2)
+    since = 1783175400
+    caps = captures_since(_client(routes), "cbonitz", since, since + 600)
     assert caps == [Capture("2026-07-04 14:32:00", "Business Rule", "My BR",
                             "vendor rep hotfix", "SET1")]
 

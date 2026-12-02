@@ -955,6 +955,9 @@ class SndeckApp(App):
             self.call_from_thread(self.notify, str(e), severity="error")
             return
         for o in outcomes:
+            if not o.pushed:
+                self.call_from_thread(self.notify, f"Skipped {o.name}: {o.reason}",
+                                      severity="warning")
             if o.capture_error:
                 self.call_from_thread(self.notify, f"Miscaptured {o.name}: {o.capture_error}",
                                       severity="error")

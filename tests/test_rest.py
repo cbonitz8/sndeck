@@ -155,3 +155,18 @@ def test_reset_session_drops_server_session_cookie():
     c.reset_session()
     c.query("sys_user")
     assert seen == [None, "JSESSIONID=S1", None]
+
+
+def test_clock_skew_comes_from_the_date_header(monkeypatch):
+    import sndeck.rest as restmod
+
+    def handler(req):
+        return httpx.Response(200, json={"result": []},
+                              headers={"date": "Sun, 29 Nov 2026 12:00:30 GMT"})
+    c = TableClient(INST, FakeToken(["AT"] * 2),
+                    http=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(RuntimeError):
+        c.clock_skew()
+    monkeypatch.setattr(restmod.time, "time", lambda: 1795953600.0)
+    c.query("sys_user")
+    assert c.clock_skew() == 30.0

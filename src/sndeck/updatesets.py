@@ -1,8 +1,11 @@
 """Read update-set state from ServiceNow (current set, drift feed, per-record capture)."""
 from __future__ import annotations
 
+import calendar
 import json
+import math
 import re
+import time
 from dataclasses import dataclass
 
 _NAME_KEY = re.compile(r"^(?P<table>.+)_(?P<sysid>[0-9a-f]{32})$")
@@ -48,14 +51,34 @@ def _cap(row: dict) -> Capture:
                    set_name=_dv(row, "update_set"), set_id=_raw(row, "update_set"))
 
 
-def recent_captures(client, username: str, hours: int = 2, limit: int = 50) -> list[Capture]:
-    q = (f"sys_created_by={username}"
-         f"^sys_created_on>=javascript:gs.hoursAgoStart({hours})"
-         f"^ORDERBYDESCsys_created_on")
+class CaptureWindowError(Exception):
+    pass
+
+
+def captures_since(client, username: str, since: float, now: float,
+                   *, limit: int = 1000) -> list[Capture]:
+    """Every sys_update_xml row this user recorded from since to now, both on the
+    instance's clock."""
+    # A re-capture into a set that already holds the record updates that row in place, so
+    # the window is on sys_updated_on: sys_created_on stays at the first capture, and
+    # sys_recorded_at is a hex counter, not a time.
+    if now < since:
+        raise CaptureWindowError(f"window ends before it starts ({now:.0f} < {since:.0f})")
+    minutes = math.ceil((now - since) / 60) + 1
+    q = (f"sys_updated_by={username}"
+         f"^sys_updated_on>=javascript:gs.minutesAgoStart({minutes})"
+         f"^ORDERBYDESCsys_updated_on")
     rows = client.query("sys_update_xml", query=q,
-                        fields=["sys_created_on", "type", "target_name", "update_set"],
+                        fields=["sys_created_on", "sys_updated_on", "type", "target_name",
+                                "update_set"],
                         display_value="all", limit=limit)
-    return [_cap(r) for r in rows]
+    if len(rows) >= limit:
+        raise CaptureWindowError(f"{limit} or more rows in the window; the check would be partial")
+    return [_cap(r) for r in rows if _utc_epoch(_raw(r, "sys_updated_on")) >= since]
+
+
+def _utc_epoch(stamp: str) -> int:
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%d %H:%M:%S"))
 
 
 def update_set_records(client, set_sys_id: str) -> tuple[int, list[tuple[str, str]]]:

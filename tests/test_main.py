@@ -100,3 +100,13 @@ def test_terminal_launch_passes_store_root_to_tui(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "SndeckApp", _FakeApp)
     assert m.main() == 0
     assert seen["root"] == str(tmp_path)
+
+
+@pytest.mark.parametrize("sub", ["lock", "tables"])
+def test_lock_and_tables_route_to_cli(sub, monkeypatch, no_tui):
+    called = {}
+    import sndeck.cli as cli
+    monkeypatch.setattr(cli, "dispatch", lambda argv: called.setdefault("argv", argv) and 0)
+    monkeypatch.setattr(sys, "argv", ["sndeck", sub, "status"])
+    m.main()
+    assert called["argv"] == [sub, "status"]
